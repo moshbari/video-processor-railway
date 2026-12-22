@@ -30,6 +30,7 @@ const captions = require('./captions');
 const rantPost = require('./rantPost');
 const talkWords = require('./talkWords');
 const faceMask = require('./faceMask');
+const ctaKeep = require('./ctaKeep');
 
 const FPS = 30;
 const CTA_WORDS = new Map();   // CTA clip url|lang|script -> caption words (same clip, many RANTs)
@@ -750,12 +751,14 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
     }
   }
   if (!pieces.length) throw new Error('Nothing to render: no video and no talks.');
+  const ctaUrl = project.cta && project.cta.url;
 
-  // The CTA clip goes last, after the ending.
-  if (project.cta && project.cta.url) {
-    say(0.94, 'Adding your CTA clip');
-    const ctaIn = path.join(workDir, `cta-in${path.extname(new URL(project.cta.url).pathname) || '.mp4'}`);
-    await r2Service.downloadFile(project.cta.url, ctaIn);
+  // The CTA clip goes last, after the ending. A clip that no longer exists must not cost the whole RANT.
+  const ctaIn = ctaUrl ? path.join(workDir, `cta-in${path.extname(new URL(ctaUrl).pathname) || '.mp4'}`) : null;
+  if (ctaUrl) say(0.94, 'Adding your CTA clip');
+  const ctaMissing = Boolean(ctaUrl) && !(await ctaKeep.fetchCta(ctaUrl, ctaIn));
+  if (ctaMissing) console.warn(`[LiveReact] CTA clip is gone, rendering without it: ${ctaUrl}`);
+  if (ctaUrl && !ctaMissing) {
     // Silences cut like everything else.
     const silence = opt.silence || 'relaxed';
     const ctaFile = await trimSilences(ctaIn, silence, path.join(workDir, 'cta-trim.mp4'));
@@ -777,7 +780,7 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   say(0.96, 'Joining it all together');
   const final = path.join(workDir, 'final.mp4');
   await concat(pieces, final, workDir);
-  return { file: final, duration: await probeDuration(final), width: cw, height: ch };
+  return { file: final, duration: await probeDuration(final), width: cw, height: ch, ctaMissing };
 }
 
 module.exports = { render, talkCuts, keepRanges, ctaPiece, trimSilences, LOOKS, blurRanges, hasAudio, fixDarkStart };

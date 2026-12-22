@@ -102,9 +102,11 @@ async function get(id, deviceId) {
 
 function notify(j) {
   if (!j.push) return;
-  const title = j.status === 'done' ? 'Your RANT is ready 🎉' : 'A RANT didn’t render';
+  const title = j.status === 'done' ? (j.ctaMissing ? 'Your RANT is ready, without your CTA' : 'Your RANT is ready 🎉') : 'A RANT didn’t render';
   const name = String(j.project?.main?.title || '').trim();
-  const body = j.status === 'done'
+  const body = j.status === 'done' && j.ctaMissing
+    ? 'Your saved CTA clip is no longer on the server. In Review, tap Change under “CTA clip at the end”, add it again, then make the RANT once more.'
+    : j.status === 'done'
     ? `${name ? `“${name.slice(0, 80)}”` : 'Your video'} is made. Open Get Transcript to save it to Photos.`
     : `${name ? `“${name.slice(0, 80)}”` : 'One video'} didn’t render. Open it and tap Make my RANT to try again.`;
   push.send(j.push, { title, body, data: { renderId: j.id, projectId: String(j.project?.id || '') } })
@@ -132,6 +134,7 @@ async function runOne(j) {
     const key = `live-react/${j.deviceId}/${String(project.id || 'p').replace(/[^a-z0-9-]/gi, '')}/final-${j.id.slice(0, 8)}.mp4`;
     const up = await rantMedia.uploadFile(r.file, key, 'video/mp4');
     j.video = { url: up.downloadUrl, duration: r.duration, width: r.width, height: r.height };
+    j.ctaMissing = Boolean(r.ctaMissing);
     j.status = 'done';
     j.progress = 100;
     j.words = 'Done';
