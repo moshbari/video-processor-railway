@@ -30,6 +30,7 @@ const captions = require('./captions');
 const rantPost = require('./rantPost');
 const talkWords = require('./talkWords');
 const faceMask = require('./faceMask');
+const faceBox = require('./faceBox');
 const ctaKeep = require('./ctaKeep');
 
 const FPS = 30;
@@ -421,7 +422,13 @@ async function watchPiece(main, a, b, watches, cw, ch, box, look, blur, evenVolu
     parts.push('[fbl][fm]alphamerge[fa]');
     parts.push('[fo][fa]overlay=eof_action=pass:format=auto[base0]');
   }
-  overlays.forEach((o, k) => {
+  if (box.custom && overlays.length) {
+    // Arranged by the user in Review: any place, size, shape, border, shadow, or swapped.
+    const made = faceBox.filters({ ...box.custom, faces: overlays, from: last, cw, ch, look, blur, len, inputs, next: idx, fps: FPS });
+    parts.push(...made.parts);
+    idx = made.next;
+    last = 'boxed';
+  } else overlays.forEach((o, k) => {
     // Face box: the look, scaled to the box, THEN Blur Me sized to the box
     // itself, so the small face is hidden as well as a full-screen talk
     // (blurring first and shrinking after made it ~3x weaker and recognisable).
@@ -547,7 +554,7 @@ async function concat(files, out, workDir) {
  *   talks:   [{ kind: 'intro'|'talk'|'ending', at, url, oops: [], cuts: [[a,b]],
  *              words?: [{ text, start, end, endsSentence }], script?, lang? }],
  *   options: { silence: 'off'|'tight'|'natural'|'relaxed', blur: 0…1, look, lookStrength: 0…1,
- *              evenVolume: bool, faceBox: { xPct, yPct, wPct } },
+ *              evenVolume: bool, faceBox?: { x, y, w, circle, border, color, shadow, swapped } (see faceBox.js) },
  *   clips?: [{ url, place: 'before'|'after', recorded: bool, look: bool, captions: bool, script?, lang? }]
  *           (extra clips in the order they play; recorded = filmed in the app, so it
  *            is cleaned like a talk: silence cuts, look, Blur Me, captions)
@@ -615,7 +622,12 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   // watchPiece), ~30% wide on a portrait video;
   // on landscape no taller than 45% of the frame.
   const portrait = ch >= cw;
-  const box = { wPct: portrait ? 0.30 : 0.22, maxHPct: portrait ? 0.32 : 0.45, ...(opt.faceBox || {}) };
+  const box = { wPct: portrait ? 0.30 : 0.22, maxHPct: portrait ? 0.32 : 0.45 };
+  const arranged = faceBox.clean(opt.faceBox);
+  if (arranged && watches.length) {
+    const g = faceBox.geometry(arranged, cw, ch);
+    box.custom = { b: arranged, g, pics: await faceBox.art(arranged, g, path.join(workDir, 'selfie'), run) };
+  }
 
   // Clean every talk.
   const cleaned = new Map();
@@ -783,4 +795,4 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   return { file: final, duration: await probeDuration(final), width: cw, height: ch, ctaMissing };
 }
 
-module.exports = { render, talkCuts, keepRanges, ctaPiece, trimSilences, LOOKS, blurRanges, hasAudio, fixDarkStart };
+module.exports = { render, watchPiece, talkCuts, keepRanges, ctaPiece, trimSilences, LOOKS, blurRanges, hasAudio, fixDarkStart };
