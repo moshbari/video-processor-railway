@@ -305,6 +305,12 @@ async function talkCuts(file, duration, talk, style) {
   return merged;
 }
 
+/** "Speed up my talks": 1 (or anything odd) = normal, never slower and never past 2x. */
+function talkSpeed(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 1 ? Math.min(2, n) : 1;
+}
+
 /** The parts of [0,duration] that survive the cuts (anything under 0.1s dropped). */
 function keepRanges(duration, cuts) {
   const keep = [];
@@ -340,9 +346,12 @@ async function trimSilences(file, style, out) {
 
 /**
  * Clean one talk into a new file at its own size: keeps only `keep` ranges,
- * applies the reactor look, levels the voice. Returns { file, duration }.
+ * applies the reactor look, levels the voice. speed (1…2) plays the picture and
+ * the voice faster, the voice keeping its normal pitch. Returns { file, duration }.
  */
-async function cleanTalk(input, out, keep, look, evenVolume) {
+async function cleanTalk(input, out, keep, look, evenVolume, speed = 1) {
+  const fastV = speed > 1 ? `setpts=PTS/${f3(speed)},` : '';
+  const fastA = speed > 1 ? `atempo=${f3(speed)},` : '';
   const audio = await hasAudio(input);
   const n = keep.length;
   const parts = [];
@@ -354,8 +363,8 @@ async function cleanTalk(input, out, keep, look, evenVolume) {
   });
   const joined = keep.map((_, i) => `[v${i}][a${i}]`).join('');
   parts.push(`${joined}concat=n=${n}:v=1:a=1[vc][ac]`);
-  parts.push(`[vc]${look ? look + ',' : ''}fps=${FPS},format=yuv420p[vo]`);
-  parts.push(`[ac]aformat=sample_rates=48000:channel_layouts=stereo${evenVolume ? ',' + LOUDNORM : ''}[ao]`);
+  parts.push(`[vc]${fastV}${look ? look + ',' : ''}fps=${FPS},format=yuv420p[vo]`);
+  parts.push(`[ac]${fastA}aformat=sample_rates=48000:channel_layouts=stereo${evenVolume ? ',' + LOUDNORM : ''}[ao]`);
   try {
     await run(['-y', '-i', input, '-filter_complex', parts.join(';'), '-map', '[vo]', '-map', '[ao]', ...ENC, ...AENC, out], 'clean talk');
   } catch (err) {
@@ -364,10 +373,10 @@ async function cleanTalk(input, out, keep, look, evenVolume) {
     // in one pass instead: select keeps the frames/samples inside the ranges.
     console.warn(`[LiveReact] clean talk: ${n} pieces failed, trying one pass (${err.message.slice(0, 80)})`);
     const expr = keep.map(([a, b]) => `between(t,${f3(a)},${f3(b)})`).join('+');
-    const one = [`[0:v]select='${expr}',setpts=N/FRAME_RATE/TB,${look ? look + ',' : ''}fps=${FPS},format=yuv420p[vo]`];
+    const one = [`[0:v]select='${expr}',setpts=N/FRAME_RATE/TB,${fastV}${look ? look + ',' : ''}fps=${FPS},format=yuv420p[vo]`];
     one.push(audio
-      ? `[0:a]aselect='${expr}',asetpts=N/SR/TB,aformat=sample_rates=48000:channel_layouts=stereo${evenVolume ? ',' + LOUDNORM : ''}[ao]`
-      : `anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=${f3(keep.reduce((t, [a, b]) => t + b - a, 0))}[ao]`);
+      ? `[0:a]aselect='${expr}',asetpts=N/SR/TB,${fastA}aformat=sample_rates=48000:channel_layouts=stereo${evenVolume ? ',' + LOUDNORM : ''}[ao]`
+      : `anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=${f3(keep.reduce((t, [a, b]) => t + b - a, 0) / speed)}[ao]`);
     await run(['-y', '-i', input, '-filter_complex', one.join(';'), '-map', '[vo]', '-map', '[ao]', ...ENC, ...AENC, out], 'clean talk (one pass)');
   }
   return { file: out, duration: await probeDuration(out) };
@@ -554,7 +563,7 @@ async function concat(files, out, workDir) {
  *   talks:   [{ kind: 'intro'|'talk'|'ending', at, url, oops: [], cuts: [[a,b]],
  *              words?: [{ text, start, end, endsSentence }], script?, lang? }],
  *   options: { silence: 'off'|'tight'|'natural'|'relaxed', blur: 0…1, look, lookStrength: 0…1,
- *              evenVolume: bool, faceBox?: { x, y, w, circle, border, color, shadow, swapped } (see faceBox.js) },
+ *              evenVolume: bool, talkSpeed?: 1…2 (the talks only, see talkSpeed), faceBox?: { x, y, w, circle, border, color, shadow, swapped } (see faceBox.js) },
  *   clips?: [{ url, place: 'before'|'after', recorded: bool, look: bool, captions: bool, script?, lang? }]
  *           (extra clips in the order they play; recorded = filmed in the app, so it
  *            is cleaned like a talk: silence cuts, look, Blur Me, captions)
@@ -600,6 +609,9 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   const lut = await lutFile(opt.look, opt.lookStrength ?? 1, workDir);
   const blur = Math.max(0, Math.min(1, Number(opt.blur) || 0));
   const evenVolume = opt.evenVolume !== false;
+  // Only what the user filmed talking (talks, intro, ending, recorded clips).
+  // The main video, the face filmed watching it, imported clips and the CTA stay normal.
+  const speed = talkSpeed(opt.talkSpeed);
 
   // "Blur the video": picked stretches of the main video, moving and frozen.
   const blurred = blurRanges(project.blurs, mainLen);
@@ -640,7 +652,7 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
     if (!keep.length) continue;   // nothing left (all silence)
     const dims = await probeDisplaySize(t.file);
     const look = t.kind === 'clip' && t.look === false ? '' : reactorFilter(lut, blur, Math.min(dims.width, dims.height));
-    const c = await cleanTalk(t.file, path.join(workDir, `talk-${i}.mp4`), keep, look, evenVolume);
+    const c = await cleanTalk(t.file, path.join(workDir, `talk-${i}.mp4`), keep, look, evenVolume, speed);
     // Captions: words the phone didn't time (Android, or an iPhone talk it couldn't hear)
     // are timed here; then moved to where they land after the cuts.
     if (opt.captions && !(Array.isArray(t.words) && t.words.length)) {
@@ -652,7 +664,7 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
       const bn = await talkWords.banglaCheck(t.file, workDir, i, t.script, t.words);
       if (bn) t.words = bn;
     }
-    if (opt.captions && Array.isArray(t.words)) c.words = captions.remapWords(t.words, cuts);
+    if (opt.captions && Array.isArray(t.words)) c.words = captions.remapWords(t.words, cuts, speed);
     cleaned.set(t, c);
   }
 
@@ -795,4 +807,4 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   return { file: final, duration: await probeDuration(final), width: cw, height: ch, ctaMissing };
 }
 
-module.exports = { render, watchPiece, talkCuts, keepRanges, ctaPiece, trimSilences, LOOKS, blurRanges, hasAudio, fixDarkStart };
+module.exports = { render, cleanTalk, talkSpeed, watchPiece, talkCuts, keepRanges, ctaPiece, trimSilences, LOOKS, blurRanges, hasAudio, fixDarkStart };

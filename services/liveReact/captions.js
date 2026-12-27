@@ -41,15 +41,15 @@ function removedBefore(t, cuts) {
   return r;
 }
 
-/** Words moved to their time in the cleaned talk; words that were cut out are dropped. */
-function remapWords(words, cuts) {
+/** Words moved to their time in the cleaned talk; words that were cut out are dropped. speed = how much faster the talk plays. */
+function remapWords(words, cuts, speed = 1) {
   const out = [];
   for (const w of words || []) {
     const s = Number(w.start), e = Number(w.end);
     if (!Number.isFinite(s) || !Number.isFinite(e) || !String(w.text || '').trim()) continue;
     const mid = (s + e) / 2;
     if (cuts.some(([a, b]) => mid >= a && mid <= b)) continue;
-    const ns = s - removedBefore(s, cuts), ne = e - removedBefore(e, cuts);
+    const ns = (s - removedBefore(s, cuts)) / speed, ne = (e - removedBefore(e, cuts)) / speed;
     out.push({ text: String(w.text).trim(), start: ns, end: Math.max(ns + 0.05, ne), endsSentence: !!w.endsSentence });
   }
   return out;
