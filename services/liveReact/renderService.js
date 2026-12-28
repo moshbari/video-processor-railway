@@ -49,6 +49,33 @@ const LOUDNORM = 'loudnorm=I=-16:TP=-1.5:LRA=11';
 const ENC = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p'];
 const AENC = ['-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k'];
 
+// --- several at once ----------------------------------------------------------
+
+// How many recordings / parts are worked on together (28 Dec 2026). Each ffmpeg
+// mostly waits on one slow step, so one at a time left ~60% of a 6-CPU server
+// idle. 1 (the default) = one after another, as before. Set RENDER_PARALLEL=3 on Forge.
+const PARALLEL = Math.max(1, Math.min(6, parseInt(process.env.RENDER_PARALLEL, 10) || 1));
+const BIG = 1920 * 1080 * 1.3;   // bigger pictures (4K) go one at a time: memory
+
+/**
+ * Runs fn(item, index) on every item, at most n together; results keep the
+ * items' order. If one fails nothing new starts, and the ones still running are
+ * waited for (their files live in a folder that is deleted afterwards).
+ */
+async function together(items, n, fn) {
+  const results = new Array(items.length);
+  let next = 0, failed = null;
+  const worker = async () => {
+    while (!failed && next < items.length) {
+      const i = next++;
+      try { results[i] = await fn(items[i], i); } catch (e) { failed = failed || { e }; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+  if (failed) throw failed.e;
+  return results;
+}
+
 // --- ffmpeg helpers ---------------------------------------------------------
 
 function run(args, label) {
@@ -180,10 +207,10 @@ function isBlurred(ranges, t) {
 
 // --- the camera's dark first frames --------------------------------------------
 
-/** Brightness (0-255) of the first n frames of a file. */
+/** Brightness (0-255) of the first n frames of a file (only its first 4 seconds are read). */
 function firstFrameLevels(file, n = 20) {
   return new Promise((resolve) => {
-    const child = spawn('ffmpeg', ['-hide_banner', '-nostdin', '-i', file, '-an', '-vf',
+    const child = spawn('ffmpeg', ['-hide_banner', '-nostdin', '-t', '4', '-i', file, '-an', '-vf',
       `select=lt(n\\,${n}),signalstats,metadata=print:key=lavfi.signalstats.YAVG`, '-vsync', '0', '-f', 'null', '-']);
     let err = '';
     child.stderr.on('data', (d) => { err += d; });
@@ -592,15 +619,17 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   const allTalks = [...(project.talks || []).filter((t) => t.url), ...clips.filter((c) => c.recorded)];
   const watches = [];
   const fetchList = [...(project.watches || []).filter((w) => w.url), ...allTalks, ...clips.filter((c) => !c.recorded)];
-  for (let i = 0; i < fetchList.length; i++) {
-    say(0.04 + 0.1 * (i / Math.max(1, fetchList.length)), 'Fetching your recordings');
-    const item = fetchList[i];
+  let fetched = 0;
+  say(0.04, 'Fetching your recordings');
+  await together(fetchList, PARALLEL, async (item, i) => {
     const file = path.join(workDir, `in-${i}${path.extname(new URL(item.url).pathname) || '.mov'}`);
     await r2Service.downloadFile(item.url, file);
     // Camera recordings only (imported clips are left as they are).
     if (!(item.kind === 'clip' && !item.recorded)) await fixDarkStart(file, workDir);
     item.file = file;
-  }
+    fetched++;
+    say(0.04 + 0.1 * (fetched / fetchList.length), 'Fetching your recordings');
+  });
   for (const w of project.watches || []) {
     if (w.file && Number.isFinite(w.sourceStart) && Number.isFinite(w.sourceEnd)) watches.push(w);
   }
@@ -643,30 +672,36 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
 
   // Clean every talk.
   const cleaned = new Map();
-  for (let i = 0; i < allTalks.length; i++) {
-    const t = allTalks[i];
-    say(0.15 + 0.3 * (i / Math.max(1, allTalks.length)), `Cleaning talk ${i + 1} of ${allTalks.length}`);
+  let tidied = 0;
+  const sayTalk = (words) => say(0.15 + 0.3 * (tidied / Math.max(1, allTalks.length)), words);
+  const cleaning = () => sayTalk(`Cleaning talk ${Math.min(allTalks.length, tidied + 1)} of ${allTalks.length}`);
+  const talkSizes = await Promise.all(allTalks.map((t) => probeDisplaySize(t.file)));
+  const bigTalk = talkSizes.some((d) => d.width * d.height > BIG);
+  if (allTalks.length) cleaning();
+  await together(allTalks, bigTalk ? 1 : PARALLEL, async (t, i) => {
     const len = await probeDuration(t.file);
     const cuts = await talkCuts(t.file, len, t, opt.silence || 'relaxed');
     const keep = keepRanges(len, cuts);
-    if (!keep.length) continue;   // nothing left (all silence)
-    const dims = await probeDisplaySize(t.file);
+    if (!keep.length) { tidied++; return; }   // nothing left (all silence)
+    const dims = talkSizes[i];
     const look = t.kind === 'clip' && t.look === false ? '' : reactorFilter(lut, blur, Math.min(dims.width, dims.height));
     const c = await cleanTalk(t.file, path.join(workDir, `talk-${i}.mp4`), keep, look, evenVolume, speed);
     // Captions: words the phone didn't time (Android, or an iPhone talk it couldn't hear)
     // are timed here; then moved to where they land after the cuts.
     if (opt.captions && !(Array.isArray(t.words) && t.words.length)) {
-      say(0.15 + 0.3 * (i / Math.max(1, allTalks.length)), `Timing captions for talk ${i + 1}`);
+      sayTalk(`Timing captions for talk ${i + 1}`);
       t.words = await talkWords.timeWords(t.file, workDir, i, t.lang || opt.captions.lang || 'english', t.script);
     } else if (opt.captions) {
       // The phone's words aren't Bangla: make sure the talk wasn't Bangla speech.
-      say(0.15 + 0.3 * (i / Math.max(1, allTalks.length)), `Checking captions for talk ${i + 1}`);
+      sayTalk(`Checking captions for talk ${i + 1}`);
       const bn = await talkWords.banglaCheck(t.file, workDir, i, t.script, t.words);
       if (bn) t.words = bn;
     }
     if (opt.captions && Array.isArray(t.words)) c.words = captions.remapWords(t.words, cuts, speed);
     cleaned.set(t, c);
-  }
+    tidied++;
+    cleaning();
+  });
 
   // What was said in the RANT, for the Facebook post (written while the video renders).
   // Talks with no words and no script (captions off) are heard here just for the post.
@@ -737,22 +772,23 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   endings.forEach((t) => steps.push({ type: 'solo', t }));
   clipSteps('after');
 
-  const pieces = [];
-  for (let i = 0; i < steps.length; i++) {
-    const s = steps[i];
-    say(0.45 + 0.5 * (i / steps.length), `Building part ${i + 1} of ${steps.length}`);
+  let built = 0;
+  const sayPart = (words) => say(0.45 + 0.49 * (built / steps.length), words);
+  const building = () => sayPart(`Building part ${Math.min(steps.length, built + 1)} of ${steps.length}`);
+  if (steps.length) building();
+  const makePart = async (s, i) => {
     const out = path.join(workDir, `piece-${String(i).padStart(3, '0')}.mp4`);
     if (s.type === 'watch') {
       const faces = faceTracks.length ? await faceMask.maskVideo(faceTracks, s.a, s.b, cw, ch, `${out}.mask.mp4`) : null;
-      pieces.push(await watchPiece(main, s.a, s.b, watches, cw, ch, box, faceLook, blur, evenVolume, out, pieceBlur(blurred, s.a, s.b, blurFilter), faces, blurFilter));
+      return watchPiece(main, s.a, s.b, watches, cw, ch, box, faceLook, blur, evenVolume, out, pieceBlur(blurred, s.a, s.b, blurFilter), faces, blurFilter);
     } else if (s.type === 'clip') {
       // An imported clip (Photos / Files / Tella or any link): silences cut like the talks, fitted like the CTA clip.
       const silence = opt.silence || 'relaxed';
-      say(0.45 + 0.5 * (i / steps.length), `Cutting silences in clip ${i + 1}`);
+      sayPart(`Cutting silences in clip ${i + 1}`);
       const clipFile = await trimSilences(s.c.file, silence, path.join(workDir, `clip-trim-${i}.mp4`));
       let cap = '';
       if (opt.captions && s.c.captions !== false) {
-        say(0.45 + 0.5 * (i / steps.length), `Captions for clip ${i + 1}`);
+        sayPart(`Captions for clip ${i + 1}`);
         const key = `${s.c.url}|${opt.captions.lang || ''}|${s.c.script || ''}|${silence}`;
         let words = CTA_WORDS.get(key);
         if (!words) {
@@ -761,7 +797,7 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
         }
         cap = await captions.captionFilter(words, opt.captions.design, opt.captions.place, cw, ch, path.join(workDir, `captions-${i}.ass`));
       }
-      pieces.push(await ctaPiece(clipFile, cw, ch, evenVolume, out, s.c.look === false ? '' : faceLook, cap));
+      return ctaPiece(clipFile, cw, ch, evenVolume, out, s.c.look === false ? '' : faceLook, cap);
     } else {
       const c = cleaned.get(s.t);
       const cap = opt.captions && !(s.t.kind === 'clip' && s.t.captions === false)
@@ -769,11 +805,17 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
         : '';
       if (s.type === 'talk') {
         const hide = isBlurred(blurred, s.at) || isBlurred(blurred, Math.max(0, s.at - 0.04));
-        pieces.push(await talkPiece(main, s.at, c.file, c.duration, cw, ch, out, workDir, i, cap, hide ? blurFilter : '', hide ? null : hideFaces));
+        return talkPiece(main, s.at, c.file, c.duration, cw, ch, out, workDir, i, cap, hide ? blurFilter : '', hide ? null : hideFaces);
       }
-      else pieces.push(await soloPiece(c.file, c.duration, cw, ch, out, cap));
+      return soloPiece(c.file, c.duration, cw, ch, out, cap);
     }
-  }
+  };
+  const pieces = await together(steps, cw * ch > BIG || bigTalk ? 1 : PARALLEL, async (s, i) => {
+    const piece = await makePart(s, i);
+    built++;
+    building();
+    return piece;
+  });
   if (!pieces.length) throw new Error('Nothing to render: no video and no talks.');
   const ctaUrl = project.cta && project.cta.url;
 
@@ -807,4 +849,4 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   return { file: final, duration: await probeDuration(final), width: cw, height: ch, ctaMissing };
 }
 
-module.exports = { render, cleanTalk, talkSpeed, watchPiece, talkCuts, keepRanges, ctaPiece, trimSilences, LOOKS, blurRanges, hasAudio, fixDarkStart };
+module.exports = { render, together, cleanTalk, talkSpeed, watchPiece, talkCuts, keepRanges, ctaPiece, trimSilences, LOOKS, blurRanges, hasAudio, fixDarkStart };
