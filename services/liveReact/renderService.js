@@ -376,7 +376,10 @@ async function trimSilences(file, style, out) {
  * applies the reactor look, levels the voice. speed (1…2) plays the picture and
  * the voice faster, the voice keeping its normal pitch. Returns { file, duration }.
  */
-async function cleanTalk(input, out, keep, look, evenVolume, speed = 1) {
+async function cleanTalk(input, out, keep, look, evenVolume, speed = 1, chunked = false) {
+  if (await tryChunks(chunked, 'clean talk', () => cleanTalkChunked(input, out, keep, look, evenVolume, speed))) {
+    return { file: out, duration: await probeDuration(out) };
+  }
   const fastV = speed > 1 ? `setpts=PTS/${f3(speed)},` : '';
   const fastA = speed > 1 ? `atempo=${f3(speed)},` : '';
   const audio = await hasAudio(input);
@@ -407,6 +410,121 @@ async function cleanTalk(input, out, keep, look, evenVolume, speed = 1) {
     await run(['-y', '-i', input, '-filter_complex', one.join(';'), '-map', '[vo]', '-map', '[ao]', ...ENC, ...AENC, out], 'clean talk (one pass)');
   }
   return { file: out, duration: await probeDuration(out) };
+}
+
+// --- one long talk, several chunks at once (30 Dec 2026) -----------------------
+
+// One long talk used to be one ffmpeg, whose steps mostly wait for each other.
+// Here its picture is made in chunks side by side, then joined without another
+// encode. The sound is always made in ONE pass (even volume needs the whole talk).
+// Everything counts in whole output frames, so joins neither drop nor repeat one.
+// RENDER_CHUNKS=3 → up to 3 chunks a talk; 1 (the default) = off, exactly as before.
+const CHUNKS = Math.max(1, Math.min(6, parseInt(process.env.RENDER_CHUNKS, 10) || 1));
+const CHUNK_MIN = 4 * FPS;   // frames: shorter chunks aren't worth starting
+
+// All chunks and parts of a render share these places, so chunking never
+// starts more heavy work than the server is set up for.
+const SLOTS = Math.max(PARALLEL, CHUNKS);
+let busy = 0;
+const waiting = [];
+async function slot(fn) {
+  if (busy >= SLOTS) await new Promise((go) => waiting.push(go)); else busy++;
+  try { return await fn(); } finally { const go = waiting.shift(); if (go) go(); else busy--; }
+}
+
+/** [[firstFrame, frames], …] for a stretch of `total` frames. */
+function chunkFrames(total, most = CHUNKS) {
+  const n = Math.max(1, Math.min(most, Math.floor(total / CHUNK_MIN)));
+  return Array.from({ length: n }, (_, k) => {
+    const from = Math.round((total * k) / n);
+    return [from, Math.round((total * (k + 1)) / n) - from];
+  });
+}
+
+/** Joins picture chunks and lays the sound under them (no re-encode). Throws if a frame is missing. */
+async function joinChunks(files, sound, total, out) {
+  const list = `${out}.txt`;
+  await fs.writeFile(list, files.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'));
+  await run(['-y', '-f', 'concat', '-safe', '0', '-i', list, '-i', sound, '-map', '0:v', '-map', '1:a', '-c', 'copy', out], 'join chunks');
+  const got = parseInt(await ffprobe(['-v', 'error', '-select_streams', 'v:0', '-count_packets',
+    '-show_entries', 'stream=nb_read_packets', '-of', 'default=nk=1:nw=1', out]), 10);
+  if (got !== total) throw new Error(`joined ${got} frames, expected ${total}`);
+  await Promise.all([...files, sound, list].map((f) => fs.remove(f)));
+}
+
+/** Runs all jobs to the end (their files must not be written after a failure), then throws the first error. */
+async function allOf(jobs) {
+  const bad = (await Promise.allSettled(jobs)).find((r) => r.status === 'rejected');
+  if (bad) throw bad.reason;
+}
+
+async function cleanTalkChunked(input, out, keep, look, evenVolume, speed) {
+  let len = 0;   // each kept range with the moment it starts in the finished talk
+  const ranges = keep.map(([a, b]) => { const r = { a, b, at: len }; len += (b - a) / speed; return r; });
+  const total = Math.round(len * FPS);
+  const plan = chunkFrames(total);
+  if (plan.length < 2) return false;
+  const half = 0.5 / FPS;
+  const files = plan.map((_, k) => `${out}.c${k}.mp4`), sound = `${out}.m4a`;
+  const pictures = plan.map(([from, count], k) => slot(async () => {
+    // A frame belongs to the chunk its rounded place falls in, hence the half frame.
+    const t0 = from / FPS - half, t1 = (from + count) / FPS + half;
+    const mine = ranges.map((r) => ({
+      ...r, s: Math.max(r.a, r.a + (t0 - r.at) * speed), e: Math.min(r.b, r.a + (t1 - r.at) * speed),
+    })).filter((r) => r.e > r.s);
+    const base = Math.max(0, mine[0].s - 0.1);
+    const inside = (r) => `gte(t,${(r.s - base).toFixed(5)})*lt(t,${(r.e - base).toFixed(5)})`;
+    const place = mine.map((r) => `${inside(r).replace(/\(t,/g, '(T,')}*(${(r.at + (base - r.a) / speed).toFixed(6)})`).join('+');
+    const vf = `select='${mine.map(inside).join('+')}',`
+      + `setpts='max(0,round((T/${speed.toFixed(6)}+${place})*${FPS}-${from}))/${FPS}/TB',`
+      + `fps=${FPS}:start_time=0,tpad=stop=-1:stop_mode=clone,${look ? look + ',' : ''}format=yuv420p`;
+    await run(['-y', '-ss', base.toFixed(5), '-t', (mine[mine.length - 1].e - base + 0.1).toFixed(5), '-i', input,
+      '-map', '0:v:0', '-vf', vf, '-frames:v', String(count), '-an', ...ENC, files[k]], `clean talk chunk ${k + 1}`);
+  }));
+  const voice = (async () => {
+    const audio = await hasAudio(input), secs = (total / FPS).toFixed(5);
+    if (!audio) return run(['-y', '-f', 'lavfi', '-t', secs, '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000', ...AENC, sound], 'clean talk sound');
+    const cut = keep.map(([a, b], i) => `[0:a]atrim=start=${a.toFixed(5)}:end=${b.toFixed(5)},asetpts=PTS-STARTPTS[a${i}]`);
+    cut.push(`${keep.map((_, i) => `[a${i}]`).join('')}concat=n=${keep.length}:v=0:a=1[ac]`);
+    cut.push(`[ac]${speed > 1 ? `atempo=${f3(speed)},` : ''}aformat=sample_rates=48000:channel_layouts=stereo${evenVolume ? ',' + LOUDNORM : ''},apad,atrim=duration=${secs}[ao]`);
+    return run(['-y', '-vn', '-i', input, '-filter_complex', cut.join(';'), '-map', '[ao]', ...AENC, sound], 'clean talk sound');
+  })();
+  await allOf([...pictures, voice]);
+  await joinChunks(files, sound, total, out);
+  return true;
+}
+
+/**
+ * The second pass over a cleaned talk (laid over the frozen frame, captions), in chunks.
+ * make(from) → { before: [input args before the talk], fc } for the chunk starting at that frame.
+ */
+async function talkInChunks(talkFile, talkLen, out, make) {
+  const total = Math.round(talkLen * FPS), plan = chunkFrames(total);
+  if (plan.length < 2) return false;
+  const files = plan.map((_, k) => `${out}.c${k}.mp4`), sound = `${out}.m4a`;
+  await allOf([
+    ...plan.map(([from, count], k) => slot(() => {
+      const { before, fc } = make(from);
+      // Starts a hair before its first frame, so rounding can't skip it.
+      return run(['-y', ...before, '-ss', Math.max(0, from / FPS - 0.01).toFixed(5), '-i', talkFile, '-filter_complex', fc,
+        '-map', '[vo]', '-frames:v', String(count), '-an', ...ENC, files[k]], `talk chunk ${k + 1}`);
+    })),
+    run(['-y', '-vn', '-i', talkFile, '-map', '0:a:0', '-t', f3(talkLen), ...AENC, sound], 'talk sound'),
+  ]);
+  await joinChunks(files, sound, total, out);
+  return true;
+}
+const ONFRAME = `setpts='round(T*${FPS})/${FPS}/TB',`;
+/** Captions are timed for the whole talk: show the filter the talk's own time, then go back. */
+const capAt = (cap, from) => (cap ? `,setpts=PTS+${(from / FPS).toFixed(6)}/TB,${cap},setpts=PTS-${(from / FPS).toFixed(6)}/TB` : '');
+
+/** Chunks when switched on and worth it; any problem → false, and the old way does the job. */
+async function tryChunks(on, what, fn) {
+  if (!on || CHUNKS < 2) return false;
+  try { return await fn(); } catch (e) {
+    console.warn(`[LiveReact] ${what} in chunks failed, doing it in one go: ${e.message.slice(0, 200)}`);
+    return false;
+  }
 }
 
 // --- pieces of the final video ------------------------------------------------
@@ -493,7 +611,7 @@ async function watchPiece(main, a, b, watches, cw, ch, box, look, blur, evenVolu
  * recording). Landscape video: the frozen frame fills it and the talk sits
  * full-height at the side.
  */
-async function talkPiece(main, at, talkFile, talkLen, cw, ch, out, workDir, i, cap = '', stillBlur = '', hideFaces = null) {
+async function talkPiece(main, at, talkFile, talkLen, cw, ch, out, workDir, i, cap = '', stillBlur = '', hideFaces = null, chunked = false) {
   const still = path.join(workDir, `still-${i}.jpg`);
   // A frozen frame inside a blurred stretch is blurred too (once, here, not on every frame).
   const vf = stillBlur ? ['-vf', stillBlur] : [];
@@ -507,30 +625,35 @@ async function talkPiece(main, at, talkFile, talkLen, cw, ch, out, workDir, i, c
   }
   if (hideFaces) await hideFaces(still, at);
   const portrait = ch >= cw;
-  let fc;
+  const graph = (lead, caps) => {
   if (portrait) {
     const mw = even(cw * 0.32);
-    fc = `[1:v]scale=${cw}:${ch}:force_original_aspect_ratio=increase,crop=${cw}:${ch},setsar=1,fps=${FPS}[t];` +
+    return `[1:v]${lead}scale=${cw}:${ch}:force_original_aspect_ratio=increase,crop=${cw}:${ch},setsar=1,fps=${FPS}[t];` +
          `[0:v]scale=${mw}:-2,pad=iw+8:ih+8:4:4:white[m];` +
-         `[t][m]overlay=x=${Math.round(cw * 0.04)}:y=${Math.round(ch * 0.04)}${cap ? ',' + cap : ''},format=yuv420p[vo]`;
-  } else {
-    const th = even(ch * 0.9);
-    fc = `[0:v]scale=${cw}:${ch}:force_original_aspect_ratio=decrease,pad=${cw}:${ch}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${FPS}[bg];` +
-         `[1:v]scale=-2:${th},pad=iw+8:ih+8:4:4:white[t];` +
-         `[bg][t]overlay=x=W-w-${Math.round(cw * 0.03)}:y=(H-h)/2${cap ? ',' + cap : ''},format=yuv420p[vo]`;
+         `[t][m]overlay=x=${Math.round(cw * 0.04)}:y=${Math.round(ch * 0.04)}${caps},format=yuv420p[vo]`;
   }
+    const th = even(ch * 0.9);
+    return `[0:v]scale=${cw}:${ch}:force_original_aspect_ratio=decrease,pad=${cw}:${ch}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${FPS}[bg];` +
+         `[1:v]${lead}scale=-2:${th},pad=iw+8:ih+8:4:4:white[t];` +
+         `[bg][t]overlay=x=W-w-${Math.round(cw * 0.03)}:y=(H-h)/2${caps},format=yuv420p[vo]`;
+  };
+  if (await tryChunks(chunked, 'talk piece', () => talkInChunks(talkFile, talkLen, out, (from) => ({
+    before: ['-loop', '1', '-t', f3(talkLen), '-i', still], fc: graph(ONFRAME, capAt(cap, from)),
+  })))) return out;
+  const fc = graph('', cap ? ',' + cap : '');
   await run(['-y', '-loop', '1', '-t', f3(talkLen), '-i', still, '-i', talkFile,
     '-filter_complex', fc, '-map', '[vo]', '-map', '1:a', '-t', f3(talkLen), ...ENC, ...AENC, out], 'talk piece');
   return out;
 }
 
 /** Intro / ending: the talk on its own, filling the frame (blurred copy behind it if the shapes differ). */
-async function soloPiece(talkFile, talkLen, cw, ch, out, cap = '') {
-  const fc = `[0:v]split[a][b];` +
+async function soloPiece(talkFile, talkLen, cw, ch, out, cap = '', chunked = false) {
+  const graph = (lead, caps) => `[0:v]${lead}split[a][b];` +
     `[a]scale=${cw}:${ch}:force_original_aspect_ratio=increase,crop=${cw}:${ch},gblur=sigma=40,eq=brightness=-0.08[bg];` +
     `[b]scale=${cw}:${ch}:force_original_aspect_ratio=decrease,setsar=1[fg];` +
-    `[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=${FPS}${cap ? ',' + cap : ''},format=yuv420p[vo]`;
-  await run(['-y', '-i', talkFile, '-filter_complex', fc, '-map', '[vo]', '-map', '0:a', '-t', f3(talkLen), ...ENC, ...AENC, out], 'solo piece');
+    `[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=${FPS}${caps},format=yuv420p[vo]`;
+  if (await tryChunks(chunked, 'solo piece', () => talkInChunks(talkFile, talkLen, out, (from) => ({ before: [], fc: graph(ONFRAME, capAt(cap, from)) })))) return out;
+  await run(['-y', '-i', talkFile, '-filter_complex', graph('', cap ? ',' + cap : ''), '-map', '[vo]', '-map', '0:a', '-t', f3(talkLen), ...ENC, ...AENC, out], 'solo piece');
   return out;
 }
 
@@ -556,7 +679,30 @@ async function ctaPiece(file, cw, ch, evenVolume, out, look = '', cap = '') {
   return out;
 }
 
+/**
+ * Joining AAC files by copying leaves a few ms of coder padding at every join, and
+ * the sound slowly slips from the picture (heard ~0.1 s late, 30 Dec 2026). Here the
+ * whole soundtrack is laid out from the parts' exact lengths and encoded once.
+ */
+async function concatExact(files, out, workDir) {
+  const list = path.join(workDir, 'concat-exact.txt'), sound = path.join(workDir, 'sound.m4a');
+  await fs.writeFile(list, files.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'));
+  // The joiner starts each part after the longest stream of the one before it.
+  const lens = await Promise.all(files.map(probeDuration));
+  if (lens.some((d) => !(d > 0))) throw new Error('a part has no length');
+  const fc = lens.map((d, i) => `[${i}:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,apad,atrim=duration=${d.toFixed(6)},asetpts=PTS-STARTPTS[a${i}]`);
+  fc.push(`${lens.map((_, i) => `[a${i}]`).join('')}concat=n=${lens.length}:v=0:a=1[ao]`);
+  await run(['-y', ...files.flatMap((f) => ['-vn', '-i', f]), '-filter_complex', fc.join(';'), '-map', '[ao]', ...AENC, sound], 'one soundtrack');
+  const picture = path.join(workDir, 'picture.mp4');
+  await run(['-y', '-f', 'concat', '-safe', '0', '-i', list, '-map', '0:v:0', '-c', 'copy', picture], 'one picture');
+  // As a file of its own the picture is moved to start at 0 here, so no black thumbnail (see concat below).
+  await run(['-y', '-i', picture, '-i', sound, '-map', '0:v:0', '-map', '1:a:0',
+    '-c', 'copy', '-movflags', '+faststart', out], 'concat exact');
+  return out;
+}
+
 async function concat(files, out, workDir) {
+  if (await tryChunks(true, 'joining', () => concatExact(files, out, workDir))) return out;
   const list = path.join(workDir, 'concat.txt');
   await fs.writeFile(list, files.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'));
   const joined = path.join(workDir, 'joined.mp4');
@@ -685,7 +831,7 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
     if (!keep.length) { tidied++; return; }   // nothing left (all silence)
     const dims = talkSizes[i];
     const look = t.kind === 'clip' && t.look === false ? '' : reactorFilter(lut, blur, Math.min(dims.width, dims.height));
-    const c = await cleanTalk(t.file, path.join(workDir, `talk-${i}.mp4`), keep, look, evenVolume, speed);
+    const c = await cleanTalk(t.file, path.join(workDir, `talk-${i}.mp4`), keep, look, evenVolume, speed, !bigTalk);
     // Captions: words the phone didn't time (Android, or an iPhone talk it couldn't hear)
     // are timed here; then moved to where they land after the cuts.
     if (opt.captions && !(Array.isArray(t.words) && t.words.length)) {
@@ -776,11 +922,12 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   const sayPart = (words) => say(0.45 + 0.49 * (built / steps.length), words);
   const building = () => sayPart(`Building part ${Math.min(steps.length, built + 1)} of ${steps.length}`);
   if (steps.length) building();
+  const small = !(cw * ch > BIG || bigTalk);
   const makePart = async (s, i) => {
     const out = path.join(workDir, `piece-${String(i).padStart(3, '0')}.mp4`);
     if (s.type === 'watch') {
       const faces = faceTracks.length ? await faceMask.maskVideo(faceTracks, s.a, s.b, cw, ch, `${out}.mask.mp4`) : null;
-      return watchPiece(main, s.a, s.b, watches, cw, ch, box, faceLook, blur, evenVolume, out, pieceBlur(blurred, s.a, s.b, blurFilter), faces, blurFilter);
+      return slot(() => watchPiece(main, s.a, s.b, watches, cw, ch, box, faceLook, blur, evenVolume, out, pieceBlur(blurred, s.a, s.b, blurFilter), faces, blurFilter));
     } else if (s.type === 'clip') {
       // An imported clip (Photos / Files / Tella or any link): silences cut like the talks, fitted like the CTA clip.
       const silence = opt.silence || 'relaxed';
@@ -805,9 +952,9 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
         : '';
       if (s.type === 'talk') {
         const hide = isBlurred(blurred, s.at) || isBlurred(blurred, Math.max(0, s.at - 0.04));
-        return talkPiece(main, s.at, c.file, c.duration, cw, ch, out, workDir, i, cap, hide ? blurFilter : '', hide ? null : hideFaces);
+        return talkPiece(main, s.at, c.file, c.duration, cw, ch, out, workDir, i, cap, hide ? blurFilter : '', hide ? null : hideFaces, small);
       }
-      return soloPiece(c.file, c.duration, cw, ch, out, cap);
+      return soloPiece(c.file, c.duration, cw, ch, out, cap, small);
     }
   };
   const pieces = await together(steps, cw * ch > BIG || bigTalk ? 1 : PARALLEL, async (s, i) => {
@@ -849,4 +996,4 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   return { file: final, duration: await probeDuration(final), width: cw, height: ch, ctaMissing };
 }
 
-module.exports = { render, together, cleanTalk, talkSpeed, watchPiece, talkCuts, keepRanges, ctaPiece, trimSilences, LOOKS, blurRanges, hasAudio, fixDarkStart };
+module.exports = { render, together, cleanTalk, talkSpeed, watchPiece, talkCuts, keepRanges, ctaPiece, trimSilences, LOOKS, blurRanges, hasAudio, fixDarkStart, chunkFrames, concat };
