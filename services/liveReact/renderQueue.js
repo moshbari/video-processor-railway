@@ -36,7 +36,7 @@ let loaded = false;
 const MAX_TRIES = 3;          // a render that took the server down 3 times is given up
 
 const publicState = (j) => ({
-  renderId: j.id, status: j.status, progress: j.progress, words: j.words, video: j.video, error: j.error,
+  renderId: j.id, status: j.status, progress: j.progress, words: j.words, left: j.status === 'working' ? j.left ?? null : null, video: j.video, error: j.error,
   said: j.said, post: j.post, postStatus: j.postStatus, batch: j.batch, place: placeOf(j),
 });
 
@@ -129,8 +129,11 @@ async function runOne(j) {
   };
   const workDir = path.join(process.env.TEMP_DIR || '/app/temp', `live-react-render-${j.id}`);
   try {
-    const r = await liveRender.render(project, workDir, (f, words) => { j.progress = Math.round(f * 100); j.words = words; }, onSaid);
+    const r = await liveRender.render(project, workDir, (f, words, left) => {
+      j.progress = Math.min(99, Math.round(f * 100)); j.words = words; j.left = left === null ? null : Math.max(1, Math.round(left));
+    }, onSaid);
     j.words = 'Saving your video';
+    j.left = null;
     const key = `live-react/${j.deviceId}/${String(project.id || 'p').replace(/[^a-z0-9-]/gi, '')}/final-${j.id.slice(0, 8)}.mp4`;
     const up = await rantMedia.uploadFile(r.file, key, 'video/mp4');
     j.video = { url: up.downloadUrl, duration: r.duration, width: r.width, height: r.height };

@@ -32,6 +32,7 @@ const talkWords = require('./talkWords');
 const faceMask = require('./faceMask');
 const faceBox = require('./faceBox');
 const ctaKeep = require('./ctaKeep');
+const { meter, watch, startOver } = require('./meter');
 
 const FPS = 30;
 const CTA_WORDS = new Map();   // CTA clip url|lang|script -> caption words (same clip, many RANTs)
@@ -55,6 +56,9 @@ const AENC = ['-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '192k'];
 // mostly waits on one slow step, so one at a time left ~60% of a 6-CPU server
 // idle. 1 (the default) = one after another, as before. Set RENDER_PARALLEL=3 on Forge.
 const PARALLEL = Math.max(1, Math.min(6, parseInt(process.env.RENDER_PARALLEL, 10) || 1));
+// Rough seconds of work per finished second (captions: per talk), measured on Forge 30 Dec 2026.
+// Only their proportions matter: they decide how much of the bar each step gets.
+const COST = { clean: 1.5, talk: 0.7, video: 1.3, clip: 0.8, captions: 7 };
 const BIG = 1920 * 1080 * 1.3;   // bigger pictures (4K) go one at a time: memory
 
 /**
@@ -78,10 +82,13 @@ async function together(items, n, fn) {
 
 // --- ffmpeg helpers ---------------------------------------------------------
 
-function run(args, label) {
+/** pic = { frames, of }: this ffmpeg makes `frames` of the step's `of` pictures (for the progress bar). */
+function run(args, label, pic = null) {
   return new Promise((resolve, reject) => {
-    const child = spawn('ffmpeg', ['-hide_banner', '-nostdin', ...args]);
+    const bar = watch(pic);
+    const child = spawn('ffmpeg', ['-hide_banner', '-nostdin', ...(bar ? bar.args : []), ...args]);
     let err = '';
+    if (bar) child.stdout.on('data', (d) => bar.read(d.toString()));
     child.stderr.on('data', (d) => { err += d.toString(); if (err.length > 20000) err = err.slice(-10000); });
     child.on('error', (e) => reject(new Error(`ffmpeg failed to start (${label}): ${e.message}`)));
     child.on('close', (code) => (code === 0 ? resolve(err) : reject(new Error(`ffmpeg ${label} failed (code ${code}): ${err.slice(-800)}`))));
@@ -123,6 +130,14 @@ async function probeDisplaySize(file) {
 async function hasAudio(file) {
   const out = await ffprobe(['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', file]).catch(() => '');
   return out.trim().length > 0;
+}
+
+/** For run(): this ffmpeg makes all the step's pictures. */
+const whole = (frames) => ({ frames, of: frames });
+
+async function frameRate(file) {
+  const [a, b] = (await ffprobe(['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=avg_frame_rate', '-of', 'csv=p=0', file]).catch(() => '')).split('/').map(Number);
+  return a > 0 && b > 0 ? a / b : FPS;
 }
 
 const even = (n) => Math.max(2, Math.round(n / 2) * 2);
@@ -238,7 +253,7 @@ async function fixDarkStart(file, workDir) {
   try {
     await run(['-y', '-i', file, '-filter_complex',
       `[0:v]trim=start_frame=${k},setpts=PTS-STARTPTS,tpad=start=${k}:start_mode=clone:stop=${k}:stop_mode=clone[v]`,
-      '-map', '[v]', '-map', '0:a?', '-c:a', 'copy', ...ENC, out], 'dark start');
+      '-map', '[v]', '-map', '0:a?', '-c:a', 'copy', ...ENC, out], 'dark start', whole((await probeDuration(file)) * (await frameRate(file))));
     await fs.move(out, file, { overwrite: true });
     console.log(`[LiveReact] swapped ${k} dark first frame(s) in ${path.basename(file)}`);
   } catch (e) {
@@ -384,6 +399,7 @@ async function cleanTalk(input, out, keep, look, evenVolume, speed = 1, chunked 
   const fastA = speed > 1 ? `atempo=${f3(speed)},` : '';
   const audio = await hasAudio(input);
   const n = keep.length;
+  const pics = whole((keep.reduce((t, [a, b]) => t + b - a, 0) / speed) * FPS);
   const parts = [];
   keep.forEach(([a, b], i) => {
     parts.push(`[0:v]trim=start=${f3(a)}:end=${f3(b)},setpts=PTS-STARTPTS[v${i}]`);
@@ -396,18 +412,19 @@ async function cleanTalk(input, out, keep, look, evenVolume, speed = 1, chunked 
   parts.push(`[vc]${fastV}${look ? look + ',' : ''}fps=${FPS},format=yuv420p[vo]`);
   parts.push(`[ac]${fastA}aformat=sample_rates=48000:channel_layouts=stereo${evenVolume ? ',' + LOUDNORM : ''}[ao]`);
   try {
-    await run(['-y', '-i', input, '-filter_complex', parts.join(';'), '-map', '[vo]', '-map', '[ao]', ...ENC, ...AENC, out], 'clean talk');
+    await run(['-y', '-i', input, '-filter_complex', parts.join(';'), '-map', '[vo]', '-map', '[ao]', ...ENC, ...AENC, out], 'clean talk', pics);
   } catch (err) {
     // Many pieces (a long talk with Tight silence cuts) + a colour look can make
     // ffmpeg's trim/concat graph fail ("Error reinitializing filters"). Same cut
     // in one pass instead: select keeps the frames/samples inside the ranges.
     console.warn(`[LiveReact] clean talk: ${n} pieces failed, trying one pass (${err.message.slice(0, 80)})`);
+    startOver();
     const expr = keep.map(([a, b]) => `between(t,${f3(a)},${f3(b)})`).join('+');
     const one = [`[0:v]select='${expr}',setpts=N/FRAME_RATE/TB,${fastV}${look ? look + ',' : ''}fps=${FPS},format=yuv420p[vo]`];
     one.push(audio
       ? `[0:a]aselect='${expr}',asetpts=N/SR/TB,${fastA}aformat=sample_rates=48000:channel_layouts=stereo${evenVolume ? ',' + LOUDNORM : ''}[ao]`
       : `anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration=${f3(keep.reduce((t, [a, b]) => t + b - a, 0) / speed)}[ao]`);
-    await run(['-y', '-i', input, '-filter_complex', one.join(';'), '-map', '[vo]', '-map', '[ao]', ...ENC, ...AENC, out], 'clean talk (one pass)');
+    await run(['-y', '-i', input, '-filter_complex', one.join(';'), '-map', '[vo]', '-map', '[ao]', ...ENC, ...AENC, out], 'clean talk (one pass)', pics);
   }
   return { file: out, duration: await probeDuration(out) };
 }
@@ -479,7 +496,7 @@ async function cleanTalkChunked(input, out, keep, look, evenVolume, speed) {
       + `setpts='max(0,round((T/${speed.toFixed(6)}+${place})*${FPS}-${from}))/${FPS}/TB',`
       + `fps=${FPS}:start_time=0,tpad=stop=-1:stop_mode=clone,${look ? look + ',' : ''}format=yuv420p`;
     await run(['-y', '-ss', base.toFixed(5), '-t', (mine[mine.length - 1].e - base + 0.1).toFixed(5), '-i', input,
-      '-map', '0:v:0', '-vf', vf, '-frames:v', String(count), '-an', ...ENC, files[k]], `clean talk chunk ${k + 1}`);
+      '-map', '0:v:0', '-vf', vf, '-frames:v', String(count), '-an', ...ENC, files[k]], `clean talk chunk ${k + 1}`, { frames: count, of: total });
   }));
   const voice = (async () => {
     const audio = await hasAudio(input), secs = (total / FPS).toFixed(5);
@@ -507,7 +524,7 @@ async function talkInChunks(talkFile, talkLen, out, make) {
       const { before, fc } = make(from);
       // Starts a hair before its first frame, so rounding can't skip it.
       return run(['-y', ...before, '-ss', Math.max(0, from / FPS - 0.01).toFixed(5), '-i', talkFile, '-filter_complex', fc,
-        '-map', '[vo]', '-frames:v', String(count), '-an', ...ENC, files[k]], `talk chunk ${k + 1}`);
+        '-map', '[vo]', '-frames:v', String(count), '-an', ...ENC, files[k]], `talk chunk ${k + 1}`, { frames: count, of: total });
     })),
     run(['-y', '-vn', '-i', talkFile, '-map', '0:a:0', '-t', f3(talkLen), ...AENC, sound], 'talk sound'),
   ]);
@@ -523,6 +540,7 @@ async function tryChunks(on, what, fn) {
   if (!on || CHUNKS < 2) return false;
   try { return await fn(); } catch (e) {
     console.warn(`[LiveReact] ${what} in chunks failed, doing it in one go: ${e.message.slice(0, 200)}`);
+    startOver();
     return false;
   }
 }
@@ -601,7 +619,7 @@ async function watchPiece(main, a, b, watches, cw, ch, box, look, blur, evenVolu
     parts.push(`[${idx}:a]anull[ao]`);
   }
   args.push('-filter_complex', parts.join(';'), '-map', '[vo]', '-map', '[ao]', '-t', f3(len), ...ENC, ...AENC, out);
-  await run(args, 'watch piece');
+  await run(args, 'watch piece', whole(len * FPS));
   return out;
 }
 
@@ -642,7 +660,7 @@ async function talkPiece(main, at, talkFile, talkLen, cw, ch, out, workDir, i, c
   })))) return out;
   const fc = graph('', cap ? ',' + cap : '');
   await run(['-y', '-loop', '1', '-t', f3(talkLen), '-i', still, '-i', talkFile,
-    '-filter_complex', fc, '-map', '[vo]', '-map', '1:a', '-t', f3(talkLen), ...ENC, ...AENC, out], 'talk piece');
+    '-filter_complex', fc, '-map', '[vo]', '-map', '1:a', '-t', f3(talkLen), ...ENC, ...AENC, out], 'talk piece', whole(talkLen * FPS));
   return out;
 }
 
@@ -652,8 +670,11 @@ async function soloPiece(talkFile, talkLen, cw, ch, out, cap = '', chunked = fal
     `[a]scale=${cw}:${ch}:force_original_aspect_ratio=increase,crop=${cw}:${ch},gblur=sigma=40,eq=brightness=-0.08[bg];` +
     `[b]scale=${cw}:${ch}:force_original_aspect_ratio=decrease,setsar=1[fg];` +
     `[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=${FPS}${caps},format=yuv420p[vo]`;
-  if (await tryChunks(chunked, 'solo piece', () => talkInChunks(talkFile, talkLen, out, (from) => ({ before: [], fc: graph(ONFRAME, capAt(cap, from)) })))) return out;
-  await run(['-y', '-i', talkFile, '-filter_complex', graph('', cap ? ',' + cap : ''), '-map', '[vo]', '-map', '0:a', '-t', f3(talkLen), ...ENC, ...AENC, out], 'solo piece');
+  if (await tryChunks(chunked, 'solo piece', () => talkInChunks(talkFile, talkLen, out, (from) => ({
+    // tpad: the talk's very last frame has no next one, and would be left out.
+    before: [], fc: graph(`${ONFRAME}fps=${FPS}:start_time=0,tpad=stop=-1:stop_mode=clone,`, capAt(cap, from)),
+  })))) return out;
+  await run(['-y', '-i', talkFile, '-filter_complex', graph('', cap ? ',' + cap : ''), '-map', '[vo]', '-map', '0:a', '-t', f3(talkLen), ...ENC, ...AENC, out], 'solo piece', whole(talkLen * FPS));
   return out;
 }
 
@@ -675,7 +696,7 @@ async function ctaPiece(file, cw, ch, evenVolume, out, look = '', cap = '') {
     `[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=${FPS}${cap ? ',' + cap : ''},format=yuv420p[vo];` +
     `[${audio ? '0' : '1'}:a]aformat=sample_rates=48000:channel_layouts=stereo${evenVolume ? ',' + LOUDNORM : ''}[ao]`;
   args.push('-filter_complex', fc, '-map', '[vo]', '-map', '[ao]', '-t', f3(len), ...ENC, ...AENC, out);
-  await run(args, 'CTA clip');
+  await run(args, 'CTA clip', whole(len * FPS));
   return out;
 }
 
@@ -742,12 +763,17 @@ async function concat(files, out, workDir) {
  *            is cleaned like a talk: silence cuts, look, Blur Me, captions)
  *   cta?: { url }   (optional CTA clip, added after everything else)
  * }
- * onProgress(fraction 0…1, words)
+ * onProgress(fraction 0…1, words, seconds left or null): real, counted from the pictures made (meter.js)
  */
 async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   await fs.ensureDir(workDir);
   const opt = project.options || {};
-  const say = (f, words) => onProgress(Math.max(0, Math.min(1, f)), words);
+  // The bar only goes forward; a new line of words keeps it where it is.
+  let at = 0, line = '', left = null;
+  const say = (f, words, secs = left) => {
+    at = Math.max(at, Math.min(1, f)); line = words; left = secs;
+    onProgress(at, line, left);
+  };
 
   say(0.02, 'Fetching your video');
   const main = path.join(workDir, 'main.mp4');
@@ -765,16 +791,16 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   const allTalks = [...(project.talks || []).filter((t) => t.url), ...clips.filter((c) => c.recorded)];
   const watches = [];
   const fetchList = [...(project.watches || []).filter((w) => w.url), ...allTalks, ...clips.filter((c) => !c.recorded)];
-  let fetched = 0;
   say(0.04, 'Fetching your recordings');
+  const fetching = meter((f) => say(0.04 + 0.16 * f, 'Fetching your recordings'));
+  fetchList.forEach((_, i) => fetching.cost(i, 1));
   await together(fetchList, PARALLEL, async (item, i) => {
     const file = path.join(workDir, `in-${i}${path.extname(new URL(item.url).pathname) || '.mov'}`);
-    await r2Service.downloadFile(item.url, file);
+    await fetching.part(i, 0.15, () => r2Service.downloadFile(item.url, file));
     // Camera recordings only (imported clips are left as they are).
-    if (!(item.kind === 'clip' && !item.recorded)) await fixDarkStart(file, workDir);
+    if (!(item.kind === 'clip' && !item.recorded)) await fetching.part(i, 0.85, () => fixDarkStart(file, workDir));
+    else await fetching.part(i, 0.85, async () => {});
     item.file = file;
-    fetched++;
-    say(0.04 + 0.1 * (fetched / fetchList.length), 'Fetching your recordings');
   });
   for (const w of project.watches || []) {
     if (w.file && Number.isFinite(w.sourceStart) && Number.isFinite(w.sourceEnd)) watches.push(w);
@@ -819,28 +845,46 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   // Clean every talk.
   const cleaned = new Map();
   let tidied = 0;
-  const sayTalk = (words) => say(0.15 + 0.3 * (tidied / Math.max(1, allTalks.length)), words);
+  const sayTalk = (words) => say(at, words);
   const cleaning = () => sayTalk(`Cleaning talk ${Math.min(allTalks.length, tidied + 1)} of ${allTalks.length}`);
   const talkSizes = await Promise.all(allTalks.map((t) => probeDisplaySize(t.file)));
   const bigTalk = talkSizes.some((d) => d.width * d.height > BIG);
+  // Everything still to do, in about the seconds it takes on Forge. Corrected as the real lengths are known.
+  const talkLens = await Promise.all(allTalks.map((t) => probeDuration(t.file)));
+  const work = meter((f, secs) => say(0.2 + 0.76 * f, line, secs === null ? null : secs + 5));
+  const talkCost = (i, secs) => {
+    work.cost(`clean ${i}`, secs * COST.clean);
+    work.cost(`captions ${i}`, opt.captions && secs ? COST.captions : 0);
+    work.cost(`talk ${i}`, secs * COST.talk);
+  };
+  allTalks.forEach((_, i) => talkCost(i, talkLens[i] / speed));
+  const playing = Array.isArray(project.parts) && project.parts.length
+    ? project.parts.reduce((t, p) => t + Math.max(0, Number(p && p[1]) - Number(p && p[0]) || 0), 0) : Math.max(0, endAt - startAt);
+  work.cost('video', playing * COST.video);
+  const others = clips.filter((c) => !c.recorded);
+  const otherLens = await Promise.all(others.map((c) => probeDuration(c.file).catch(() => 0)));
+  others.forEach((c, i) => work.cost(c, (otherLens[i] || 0) * COST.clip));
+  if (project.cta && project.cta.url) work.cost('cta', 15 * COST.clip);
+
   if (allTalks.length) cleaning();
   await together(allTalks, bigTalk ? 1 : PARALLEL, async (t, i) => {
-    const len = await probeDuration(t.file);
+    const len = talkLens[i];
     const cuts = await talkCuts(t.file, len, t, opt.silence || 'relaxed');
     const keep = keepRanges(len, cuts);
+    talkCost(i, keep.reduce((s, [a, b]) => s + b - a, 0) / speed);
     if (!keep.length) { tidied++; return; }   // nothing left (all silence)
     const dims = talkSizes[i];
     const look = t.kind === 'clip' && t.look === false ? '' : reactorFilter(lut, blur, Math.min(dims.width, dims.height));
-    const c = await cleanTalk(t.file, path.join(workDir, `talk-${i}.mp4`), keep, look, evenVolume, speed, !bigTalk);
+    const c = await work.part(`clean ${i}`, 1, () => cleanTalk(t.file, path.join(workDir, `talk-${i}.mp4`), keep, look, evenVolume, speed, !bigTalk));
     // Captions: words the phone didn't time (Android, or an iPhone talk it couldn't hear)
     // are timed here; then moved to where they land after the cuts.
     if (opt.captions && !(Array.isArray(t.words) && t.words.length)) {
       sayTalk(`Timing captions for talk ${i + 1}`);
-      t.words = await talkWords.timeWords(t.file, workDir, i, t.lang || opt.captions.lang || 'english', t.script);
+      t.words = await work.part(`captions ${i}`, 1, () => talkWords.timeWords(t.file, workDir, i, t.lang || opt.captions.lang || 'english', t.script));
     } else if (opt.captions) {
       // The phone's words aren't Bangla: make sure the talk wasn't Bangla speech.
       sayTalk(`Checking captions for talk ${i + 1}`);
-      const bn = await talkWords.banglaCheck(t.file, workDir, i, t.script, t.words);
+      const bn = await work.part(`captions ${i}`, 1, () => talkWords.banglaCheck(t.file, workDir, i, t.script, t.words));
       if (bn) t.words = bn;
     }
     if (opt.captions && Array.isArray(t.words)) c.words = captions.remapWords(t.words, cuts, speed);
@@ -919,15 +963,18 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
   clipSteps('after');
 
   let built = 0;
-  const sayPart = (words) => say(0.45 + 0.49 * (built / steps.length), words);
+  const sayPart = (words) => say(at, words);
   const building = () => sayPart(`Building part ${Math.min(steps.length, built + 1)} of ${steps.length}`);
   if (steps.length) building();
   const small = !(cw * ch > BIG || bigTalk);
+  // The stretches of video that really play (a step can be dropped or cut when talks overlap).
+  const watched = steps.reduce((t, s) => t + (s.type === 'watch' ? s.b - s.a : 0), 0);
+  work.cost('video', watched * COST.video);
   const makePart = async (s, i) => {
     const out = path.join(workDir, `piece-${String(i).padStart(3, '0')}.mp4`);
     if (s.type === 'watch') {
       const faces = faceTracks.length ? await faceMask.maskVideo(faceTracks, s.a, s.b, cw, ch, `${out}.mask.mp4`) : null;
-      return slot(() => watchPiece(main, s.a, s.b, watches, cw, ch, box, faceLook, blur, evenVolume, out, pieceBlur(blurred, s.a, s.b, blurFilter), faces, blurFilter));
+      return slot(() => work.part('video', (s.b - s.a) / watched, () => watchPiece(main, s.a, s.b, watches, cw, ch, box, faceLook, blur, evenVolume, out, pieceBlur(blurred, s.a, s.b, blurFilter), faces, blurFilter)));
     } else if (s.type === 'clip') {
       // An imported clip (Photos / Files / Tella or any link): silences cut like the talks, fitted like the CTA clip.
       const silence = opt.silence || 'relaxed';
@@ -944,17 +991,17 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
         }
         cap = await captions.captionFilter(words, opt.captions.design, opt.captions.place, cw, ch, path.join(workDir, `captions-${i}.ass`));
       }
-      return ctaPiece(clipFile, cw, ch, evenVolume, out, s.c.look === false ? '' : faceLook, cap);
+      return work.part(s.c, 1, () => ctaPiece(clipFile, cw, ch, evenVolume, out, s.c.look === false ? '' : faceLook, cap));
     } else {
-      const c = cleaned.get(s.t);
+      const c = cleaned.get(s.t), unit = `talk ${allTalks.indexOf(s.t)}`;
       const cap = opt.captions && !(s.t.kind === 'clip' && s.t.captions === false)
         ? await captions.captionFilter(c.words, opt.captions.design, opt.captions.place, cw, ch, path.join(workDir, `captions-${i}.ass`))
         : '';
       if (s.type === 'talk') {
         const hide = isBlurred(blurred, s.at) || isBlurred(blurred, Math.max(0, s.at - 0.04));
-        return talkPiece(main, s.at, c.file, c.duration, cw, ch, out, workDir, i, cap, hide ? blurFilter : '', hide ? null : hideFaces, small);
+        return work.part(unit, 1, () => talkPiece(main, s.at, c.file, c.duration, cw, ch, out, workDir, i, cap, hide ? blurFilter : '', hide ? null : hideFaces, small));
       }
-      return soloPiece(c.file, c.duration, cw, ch, out, cap, small);
+      return work.part(unit, 1, () => soloPiece(c.file, c.duration, cw, ch, out, cap, small));
     }
   };
   const pieces = await together(steps, cw * ch > BIG || bigTalk ? 1 : PARALLEL, async (s, i) => {
@@ -968,8 +1015,9 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
 
   // The CTA clip goes last, after the ending. A clip that no longer exists must not cost the whole RANT.
   const ctaIn = ctaUrl ? path.join(workDir, `cta-in${path.extname(new URL(ctaUrl).pathname) || '.mp4'}`) : null;
-  if (ctaUrl) say(0.94, 'Adding your CTA clip');
+  if (ctaUrl) say(at, 'Adding your CTA clip');
   const ctaMissing = Boolean(ctaUrl) && !(await ctaKeep.fetchCta(ctaUrl, ctaIn));
+  if (ctaMissing) work.cost('cta', 0);
   if (ctaMissing) console.warn(`[LiveReact] CTA clip is gone, rendering without it: ${ctaUrl}`);
   if (ctaUrl && !ctaMissing) {
     // Silences cut like everything else.
@@ -978,7 +1026,7 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
     let cap = '';
     if (opt.captions) {
       // Same captions as the talks (the CTA is usually the same clip every RANT, so its words are kept a while).
-      say(0.945, 'Captions for your CTA clip');
+      say(at, 'Captions for your CTA clip');
       const key = `${project.cta.url}|${opt.captions.lang || ''}|${project.cta.script || ''}|${silence}`;
       let words = CTA_WORDS.get(key);
       if (!words) {
@@ -987,10 +1035,10 @@ async function render(project, workDir, onProgress = () => {}, onSaid = null) {
       }
       cap = await captions.captionFilter(words, opt.captions.design, opt.captions.place, cw, ch, path.join(workDir, 'captions-cta.ass'));
     }
-    pieces.push(await ctaPiece(ctaFile, cw, ch, evenVolume, path.join(workDir, 'piece-cta.mp4'), faceLook, cap));
+    pieces.push(await work.part('cta', 1, () => ctaPiece(ctaFile, cw, ch, evenVolume, path.join(workDir, 'piece-cta.mp4'), faceLook, cap)));
   }
 
-  say(0.96, 'Joining it all together');
+  say(0.96, 'Joining it all together', 5);
   const final = path.join(workDir, 'final.mp4');
   await concat(pieces, final, workDir);
   return { file: final, duration: await probeDuration(final), width: cw, height: ch, ctaMissing };
